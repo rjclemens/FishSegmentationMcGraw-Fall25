@@ -4,42 +4,44 @@ from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
 import os
 from skimage.morphology import skeletonize
 import matplotlib.pyplot as plt
-from scipy.interpolate import splprep, splev
+from typing import List, Optional
 
-# Ensure output directory exists
-# img_name = 'well_A6_img01'
-# img_name = 'well_E1_img98'
-# img_name = 'well_A9_img41'
-# img_name = 'well_B3_img53'
-# img_name = 'well_G6_img71'
-# img_name = 'img03'
-# output_dir = f"{img_name}_segmented_masks1"
-# os.makedirs(output_dir, exist_ok=True)
+model_name = "sam_vit_h_4b8939.pth"
+output_dir_seg = "ALL_IMGS_SEGMENTED_RAL"
+output_dir_fits = "ALL_IMGS_FITTED_RAL"
+output_dir_sampled_imgs = "ALL_IMGS_SAMPLED_RAL"
 
-def load_sam_model():
-    checkpoint_path = "sam_vit_h_4b8939.pth"  
-    model_type = "vit_h" 
-    return sam_model_registry[model_type](checkpoint=checkpoint_path)
+LOWER_PIX_BOUND = 3000
+UPPER_PIX_BOUND = 12000
+# LOWER_PIX_BOUND = 30000
+# UPPER_PIX_BOUND = 120000
 
-def load_image(img_name):
-    image_path = f"ALL_IMGS_LABELED/{img_name}"
-    image = cv2.imread(image_path)
-    if image is None:
-        raise FileNotFoundError(f"Image not found at: {image_path}")
-    image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    cv2.resize(image_rgb, (1024, 1024))
-    return image_rgb
+severities = {}
 
-def mask_touches_corner(mask_bool, img_h, img_w):
-    """mask_bool: 2-D bool array (H×W) from mask['segmentation']"""
-    # corners = (0,0), (0,W-1), (H-1,0), (H-1,W-1)
-    corners = [(0, 0), (0, img_w-1), (img_h-1, 0), (img_h-1, img_w-1)]
-    return any(mask_bool[r, c] for r, c in corners)
+class FishSkeletonImage:
+    img_name: str
+    image_rgb: Optional[np.ndarray]
+    segmented_image_bgr: Optional[np.ndarray]
+    mask_segmentation: np.ndarray
+
+    fish_binary: np.ndarray
+    skeleton: np.ndarray
+    lin_connector: np.ndarray
+
+    x_sorted: np.ndarray
+    y_sorted: np.ndarray
+    midline_points: np.ndarray
+    fit_rotated: np.ndarray
+    fit_original: np.ndarray
+
+    severity: float
 
 def main():
-    imgs = os.listdir("ALL_IMGS_LABELED")
-    for img_name in imgs:
-        image_rgb = load_image(img_name)
+    # imgs = os.listdir("ALL_IMGS_LABELED")
+    vids = os.listdir("03_HR__20251107_164845_790")
+    for img_name in vids:
+        # image_rgb = load_image(img_name)
+        image_rgb = load_video(img_name)
         sam = load_sam_model()
         img_h, img_w = image_rgb.shape[:2]
 
@@ -54,16 +56,21 @@ def main():
             points_per_batch=5           # Adjust for memory constraints if needed
         )
 
+
+        # crop imgs for 11/7 dataset
+        image_rgb, img_h, img_w = crop_img_by_center(image_rgb, 0.7, img_h, img_w)
+        cv2.imwrite(f"{output_dir_sampled_imgs}/{img_name}.png", image_rgb)
+
         masks = mask_generator.generate(image_rgb)
         filtered_masks = [
             mask for mask in masks 
-            if 30000 < mask['area'] < 120000
+            if LOWER_PIX_BOUND < mask['area'] < UPPER_PIX_BOUND
             if not mask_touches_corner(mask['segmentation'], img_h, img_w)
             ]
 
         segmented_image_bgrs = []
 
-        output_dir = f"ALL_IMGS_SEGMENTED/{img_name}_segmented_masks"
+        output_dir = f"{output_dir_seg}/{img_name}_segmented_masks"
         os.makedirs(output_dir, exist_ok=True)
 
         for i, mask in enumerate(filtered_masks):
@@ -81,47 +88,73 @@ def main():
                 f"  ├─ Crop Box       : {mask['crop_box']} (x,y,w,h)\n"
                 f"  ├─ Point Coords   : {mask['point_coords']}\n")
         
-        # Skeletonize mask with highest IoU and stability
-        skeletonize_and_fit_fish(img_name, image_rgb, filtered_masks[0]['segmentation'], segmented_image_bgrs[0])
+        # Select "best prediction"-- highest IoU & stability
+        fish = FishSkeletonImage()
+        fish.img_name = img_name
+        fish.image_rgb = image_rgb
+
+        if not filtered_masks:
+            severities[img_name] = -1
+            continue
+        fish.mask_segmentation = filtered_masks[0]['segmentation']
+        fish.segmented_image_bgr = segmented_image_bgrs[0]
+
+        skeletonize_and_fit_fish(fish)
+        plot_figures(fish)
+
+        severities[img_name] = fish.severity
+    
+    for key in sorted(severities):
+        print(f"{key}: {severities[key]:.2f}")
+
+    real_severities = np.array([v for v in severities.values() if v != -1])
+    avg_severity = np.average(real_severities)
+    print(f"\nAVG: {avg_severity}")
 
 
-def skeletonize_and_fit_fish(img_name, image_rgb, mask_segmentation, segmented_image_bgr):
-    """
-    Process a binary fish mask:
-      - Extract skeleton
-      - PCA (align points along major axis)
-      - Fit 2nd-order polynomial
+def load_sam_model():
+    checkpoint_path = model_name
+    model_type = "vit_h" 
+    return sam_model_registry[model_type](checkpoint=checkpoint_path)
 
-    Args:
-        image_rgb (np.ndarray): Original image
-        mask (np.ndarray): Binary mask (H, W), bool or uint8
-        segmented_image_bgr (np.ndarray): Image of segmented fish
+def load_image(img_name):
+    image_path = f"ALL_IMGS_LABELED/{img_name}"
+    image = cv2.imread(image_path)
+    if image is None:
+        raise FileNotFoundError(f"Image not found at: {image_path}")
+    image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    cv2.resize(image_rgb, (1024, 1024))
+    return image_rgb
 
-    Returns:
-        poly_coeffs: [a, b, c] for y = a*x^2 + b*x + c (or x = a*y^2 + ...)
-    """
+def load_video(video_name):
+    video_path = f"03_HR__20251107_164845_790/{video_name}"
+    cap = cv2.VideoCapture(video_path)
+    _, frame = cap.read()
+    image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    cv2.resize(image_rgb, (1024, 1024))
+    return image_rgb
 
-    # skeletonize binary mask
+def mask_touches_corner(mask_bool, img_h, img_w):
+    """mask_bool: 2-D bool array (H×W) from mask['segmentation']"""
+    corners = [(0, 0), (0, img_w-1), (img_h-1, 0), (img_h-1, img_w-1)]
+    return any(mask_bool[r, c] for r, c in corners)
+
+def crop_img_by_center(img, percent, img_h, img_w):
+    lower, upper = (1 - percent)/2, (1 + percent)/2
+    img = img[int(lower*img_h):int(upper*img_h), int(lower*img_w):int(upper*img_w)]
+    return img, int(img_h*percent), int(img_w*percent)
+
+def skeletonize_mask(mask_segmentation):
     fish_binary = mask_segmentation.astype(np.uint8) * 255
     fish_binary_bool = fish_binary // 255
     skeleton = skeletonize(fish_binary_bool).astype(np.uint8) * 255
 
-    # Get all skeleton points (across all segments)
     ys, xs = np.where(skeleton > 0)
-    if len(xs) < 10:
-        # Fallback to contour points if skeleton is too sparse
-        contours, _ = cv2.findContours(fish_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            raise ValueError("No contours found. Check fish_binary.png.")
-        fish_contour = max(contours, key=cv2.contourArea)
-        contour_points = fish_contour.squeeze()
-        step = max(1, len(contour_points) // 50)
-        midline_points = contour_points[::step]
-        print(f"Using {len(midline_points)} contour points as fallback")
-    else:
-        midline_points = np.column_stack((xs, ys))
-        print(f"Using {len(midline_points)} skeleton points from all segments")
+    midline_points = np.column_stack((xs, ys))
 
+    return fish_binary, skeleton, midline_points
+
+def rotate_major_axis(midline_points):
     # PCA to align points along major axis
     center = midline_points.mean(axis=0)
     centered = midline_points - center
@@ -134,40 +167,88 @@ def skeletonize_and_fit_fish(img_name, image_rgb, mask_segmentation, segmented_i
     rot_matrix = np.array([[cos, sin], [-sin, cos]])
     rotated = centered @ rot_matrix.T
 
+    return rotated, center, cos, sin
+
+def sort_skeleton(rotated):
     # Sort by x-coordinate for polynomial fitting
     sort_idx = np.argsort(rotated[:, 0])
     x_sorted = rotated[sort_idx, 0]
     y_sorted = rotated[sort_idx, 1]
 
-    # Fit polynomial (degree 2) to interpolate across gaps
-    degree = 2
+    # Connect head to tail linearly
+    x0, y0 = x_sorted[0], y_sorted[0]
+    xn, yn = x_sorted[-1], y_sorted[-1]
+    lin_connector = np.linspace([x0, y0], [xn, yn], num=100)
+
+    return x_sorted, y_sorted, lin_connector
+
+def fit_poly(x_sorted, y_sorted):
+    degree = 4
     coeffs = np.polyfit(x_sorted, y_sorted, degree)
     p = np.poly1d(coeffs)
     print(f"Polynomial coefficients (highest degree first): {coeffs}")
 
-    # Generate smooth fitted curve
     x_fit = np.linspace(x_sorted.min(), x_sorted.max(), 100)
     y_fit = p(x_fit)
-    fit_rotated = np.column_stack((x_fit, y_fit))
 
-    # Rotate back to original coordinates
+    return x_fit, y_fit
+
+def undo_rotation(fit_rotated, center, cos, sin):
     rot_back = np.array([[cos, -sin], [sin, cos]])
     fit_original = (fit_rotated @ rot_back.T) + center
+    return fit_original
 
+def skeletonize_and_fit_fish(fish: FishSkeletonImage):
+    """
+    Process a binary fish mask:
+      - Extract skeleton
+      - PCA (align points along major axis)
+      - Fit 4th-order polynomial
+      - Determine bend severity
+    """
+    mask_segmentation = fish.mask_segmentation
+
+    # EXTRACT SKELETON
+    fish_binary, skeleton, midline_points = skeletonize_mask(mask_segmentation)
+
+    # PCA
+    rotated, center, cos, sin = rotate_major_axis(midline_points)
+
+    # POLY FITTING
+    x_sorted, y_sorted, lin_connector = sort_skeleton(rotated)
+    x_fit, y_fit = fit_poly(x_sorted, y_sorted)
+    fit_rotated = np.column_stack((x_fit, y_fit))
+    fit_original = undo_rotation(fit_rotated, center, cos, sin)
+
+    # SEVERITY
+    severity = curvature_severity(x_fit, y_fit, lin_connector)
+    print(f"Severity (degree-4) = {severity:.6f}")
+
+    fish.fish_binary = fish_binary
+    fish.skeleton = skeleton
+    fish.lin_connector = lin_connector
+
+    fish.x_sorted = x_sorted
+    fish.y_sorted = y_sorted
+    fish.midline_points = midline_points
+    fish.fit_rotated = fit_rotated
+    fish.fit_original = fit_original
+
+    fish.severity = severity
+
+
+def plot_figures(fish: FishSkeletonImage):
     # Draw polynomial midline (blue)
-    segmented_image_bgr_poly_fit = segmented_image_bgr.copy()
-    fit_points = fit_original.astype(np.int32).reshape((-1, 1, 2))
+    segmented_image_bgr_poly_fit = fish.segmented_image_bgr.copy()
+    fit_points = fish.fit_original.astype(np.int32).reshape((-1, 1, 2))
     cv2.polylines(segmented_image_bgr_poly_fit, [fit_points], isClosed=False, color=(255, 255, 255), thickness=6)
 
-    # Save outputs
-    cv2.imwrite("fish_segmented_polynomial_fit.png", segmented_image_bgr_poly_fit)
-    np.save("polynomial_coefficients.npy", coeffs)
-    np.savetxt("midline_points.txt", fit_original, fmt='%d')
+    x_fit, y_fit = fish.fit_rotated.T
 
     # Display results
     _, axs = plt.subplots(1, 4, figsize=(20, 5))  # 1 row, 4 cols
 
-    axs[0].imshow(image_rgb)
+    axs[0].imshow(fish.image_rgb)
     axs[0].set_title("Original Image")
     axs[0].axis("off")
 
@@ -175,67 +256,28 @@ def skeletonize_and_fit_fish(img_name, image_rgb, mask_segmentation, segmented_i
     axs[1].set_title("Segmented Fish + Polynomial Midline")
     axs[1].axis("off")
 
-    axs[2].imshow(skeleton, cmap="gray")
-    axs[2].imshow(fish_binary, cmap="gray")
-    axs[2].scatter(midline_points[:, 0], midline_points[:, 1], c="orange", s=1)
+    axs[2].imshow(fish.skeleton, cmap="gray")
+    axs[2].imshow(fish.fish_binary, cmap="gray")
+    axs[2].scatter(fish.midline_points[:, 0], fish.midline_points[:, 1], c="orange", s=5, alpha=0.5)
     axs[2].set_title("Skeleton Overlayed on Fish Binary")
     axs[2].axis("off")
 
-    axs[3].scatter(x_sorted, y_sorted, c="red", s=5, alpha=0.5, label="Skeleton")
-    axs[3].plot(x_fit, y_fit, "b-", linewidth=2, label=f"Severity: {abs(coeffs[0]):.2g}")
+    axs[3].scatter(fish.x_sorted, fish.y_sorted, c="red", s=5, alpha=0.5, label="Skeleton")
+    axs[3].scatter(fish.lin_connector[:, 0], fish.lin_connector[:, 1], s=5, alpha=0.5, c="green", label="Linear Fit")
+    axs[3].plot(x_fit, y_fit, "b-", linewidth=2, label=f"Severity: {fish.severity:.3g}")
     axs[3].set_title(f"Poly Fit")
-    axs[3].set_ylim(-200, 200)
+    axs[3].set_ylim(-400, 400)
     axs[3].legend()
     axs[3].grid(True, alpha=0.3)
 
     # plt.show()
-    plt.savefig(f'ALL_IMGS_FITTED/{img_name}')
+    plt.savefig(f'{output_dir_fits}/{fish.img_name}.png')
 
+def curvature_severity(x_fit, y_fit, lin_connector):
+    integral = np.trapz(np.abs(y_fit - lin_connector[:, 1]), x_fit)
+    normalizer = np.hypot(x_fit[-1] - x_fit[0], y_fit[-1] - y_fit[0])
 
-def fit_parametric_curve(x, y, s=0, k=3, n_points=200):
-    """
-    Fit a smooth 2D parametric curve to noisy/scattered points (x, y).
-    
-    Parameters:
-        x, y : array-like, same length
-        s : float, smoothing factor (0 = interpolate, >0 = smooth)
-        k : int, spline degree (3 = cubic, common choice)
-        n_points : int, number of points in output curve
-    
-    Returns:
-        t : array, parameter (can be arc length approximated)
-        x_fit, y_fit : smooth fitted curve
-        spline : tuple (tck, u) for re-evaluation
-        eval_func : callable t -> (x(t), y(t))
-    """
-    # 1. Parameterize by cumulative arc length (better than index)
-    dx = np.diff(x)
-    dy = np.diff(y)
-    dist = np.sqrt(dx**2 + dy**2)
-    t = np.concatenate([[0], np.cumsum(dist)])  # arc length parameter
-    t = t / t[-1]  # normalize to [0,1]
-
-    # 2. Fit B-spline (handles loops, asymmetry, sharp turns)
-    tck, u = splprep([x, y], u=t, s=s, k=k, per=False)
-
-    # 3. Evaluate on uniform parameter grid
-    t_new = np.linspace(0, 1, n_points)
-    x_fit, y_fit = splev(t_new, tck)
-
-    # 4. Return callable: t (0..1) -> (x, y)
-    def curve_func(t):
-        return splev(t, tck)
-
-    return t_new, np.array(x_fit), np.array(y_fit), (tck, u), curve_func
-
-def curve_sharpness(curve_func, n=500):
-    t = np.linspace(0, 1, n)
-    x, y = curve_func(t)
-    kappa = np.abs(np.gradient(np.gradient(x)) * np.gradient(y) - np.gradient(x) * np.gradient(np.gradient(y))) / (np.gradient(x)**2 + np.gradient(y)**2)**1.5
-    idx_max = np.nanargmax(kappa)
-    t_max = idx_max/n
-    print(t_max, kappa[idx_max])
-    return t_max, kappa[idx_max]
+    return integral/normalizer
 
 if __name__ == "__main__":
     main()
