@@ -4,17 +4,23 @@ from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
 import os
 from skimage.morphology import skeletonize
 import matplotlib.pyplot as plt
-from typing import List, Optional
+from typing import Optional
 
 model_name = "sam_vit_h_4b8939.pth"
-output_dir_seg = "ALL_IMGS_SEGMENTED_RAL"
-output_dir_fits = "ALL_IMGS_FITTED_RAL"
-output_dir_sampled_imgs = "ALL_IMGS_SAMPLED_RAL"
+# input_img_dir = "Screening_FH"
+input_img_dir = "ALL_IMGS_LABELED"
+# output_dir_seg = "ALL_IMGS_SEGMENTED_RAL"
+output_dir_seg = "ALL_IMGS_SEGMENTED"
+# output_dir_fits = "ALL_IMGS_FITTED_RAL"
+output_dir_fits = "ALL_IMGS_FITTED"
+# output_dir_sampled_imgs = "ALL_IMGS_SAMPLED_RAL"
+output_dir_sampled_imgs = "ALL_IMGS_SAMPLED"
 
-LOWER_PIX_BOUND = 3000
-UPPER_PIX_BOUND = 12000
-# LOWER_PIX_BOUND = 30000
-# UPPER_PIX_BOUND = 120000
+# These values will change dependent on the resolution of the images
+# LOWER_PIX_BOUND = 3000
+# UPPER_PIX_BOUND = 10000
+LOWER_PIX_BOUND = 50000
+UPPER_PIX_BOUND = 150000
 
 severities = {}
 
@@ -37,17 +43,20 @@ class FishSkeletonImage:
     severity: float
 
 def main():
-    # imgs = os.listdir("ALL_IMGS_LABELED")
-    vids = os.listdir("03_HR__20251107_164845_790")
-    for img_name in vids:
+    imgs = os.listdir(input_img_dir)
+    # vids = os.listdir("03_HR__20251107_164845_790")
+
+    # imgs = ["well_A10_img65.png", "well_A3_img21.png", "well_C11_img09.png", "well_C1_img21.png", "well_C3_img94.png", "well_C3_img94.png", "well_D1_img23.png", "well_D2_img44.png", "well_D4_img15.png", "well_G7_img68.png"]
+    imgs = ["well_C4_img71.png"]
+    for img_name in imgs:
         # image_rgb = load_image(img_name)
-        image_rgb = load_video(img_name)
+        image_rgb = load_image(img_name)
         sam = load_sam_model()
         img_h, img_w = image_rgb.shape[:2]
 
         mask_generator = SamAutomaticMaskGenerator(
             model=sam,
-            points_per_side=16,           # Low density grid; fewer masks
+            points_per_side=16,            # points^2 total masks (can increase with higher comp. power)
             pred_iou_thresh=0.8,          # Lower to include fish masks with moderate confidence
             stability_score_thresh=0.8,   # Lower to handle reflections or fuzzy edges
             min_mask_region_area=40000,    # Filter out small noise (e.g., reflections)
@@ -58,8 +67,8 @@ def main():
 
 
         # crop imgs for 11/7 dataset
-        image_rgb, img_h, img_w = crop_img_by_center(image_rgb, 0.7, img_h, img_w)
-        cv2.imwrite(f"{output_dir_sampled_imgs}/{img_name}.png", image_rgb)
+        # image_rgb, img_h, img_w = crop_img_by_center(image_rgb, 0.7, img_h, img_w)
+        # cv2.imwrite(f"{output_dir_sampled_imgs}/{img_name}.png", image_rgb)
 
         masks = mask_generator.generate(image_rgb)
         filtered_masks = [
@@ -67,6 +76,8 @@ def main():
             if LOWER_PIX_BOUND < mask['area'] < UPPER_PIX_BOUND
             if not mask_touches_corner(mask['segmentation'], img_h, img_w)
             ]
+
+        # filtered_masks = masks
 
         segmented_image_bgrs = []
 
@@ -118,7 +129,7 @@ def load_sam_model():
     return sam_model_registry[model_type](checkpoint=checkpoint_path)
 
 def load_image(img_name):
-    image_path = f"ALL_IMGS_LABELED/{img_name}"
+    image_path = f"{input_img_dir}/{img_name}"
     image = cv2.imread(image_path)
     if image is None:
         raise FileNotFoundError(f"Image not found at: {image_path}")
@@ -272,6 +283,7 @@ def plot_figures(fish: FishSkeletonImage):
 
     # plt.show()
     plt.savefig(f'{output_dir_fits}/{fish.img_name}.png')
+    plt.close()
 
 def curvature_severity(x_fit, y_fit, lin_connector):
     integral = np.trapz(np.abs(y_fit - lin_connector[:, 1]), x_fit)
